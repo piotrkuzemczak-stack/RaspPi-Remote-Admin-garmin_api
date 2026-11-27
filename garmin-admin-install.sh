@@ -29,7 +29,7 @@ echo -e "${GREEN}[+] Internet connection is OK.${NC}\n"
 echo -e "${YELLOW}[Step 1/4] Installing system dependencies...${NC}"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq > /dev/null 2>&1
-apt-get install -y -qq sudo python3 python3-flask python3-waitress curl jq procps iproute2 iw util-linux coreutils i2c-tools gpiod > /dev/null 2>&1
+apt-get install -y -qq sudo python3 python3-flask python3-waitress curl jq procps iproute2 iw util-linux coreutils i2c-tools gpiod psmisc > /dev/null 2>&1
 echo -e "${GREEN}[+] Dependencies installed successfully.${NC}\n"
 
 # Stop service if already running to free up its port before checking
@@ -84,10 +84,8 @@ if ! tailscale status &> /dev/null; then
 fi
 
 echo "Configuring Tailscale Funnel..."
-# Reset existing serve/funnel config to prevent 'listener already exists' errors
 tailscale serve reset > /dev/null 2>&1 || true
 
-# timeout 6 prevents tailscale CLI from hanging forever if Funnel awaits browser authorization
 FUNNEL_OUT=$(timeout 6 tailscale funnel --bg "$API_PORT" </dev/null 2>&1 || true)
 
 if echo "$FUNNEL_OUT" | grep -q "login.tailscale.com" || echo "$FUNNEL_OUT" | grep -q "allow"; then
@@ -96,7 +94,7 @@ if echo "$FUNNEL_OUT" | grep -q "login.tailscale.com" || echo "$FUNNEL_OUT" | gr
     echo -e "\n${YELLOW}============================================================${NC}"
     echo -e "${CYAN} [i]  INSTALLATION PAUSED - WAITING FOR YOUR ACTION  [i] ${NC}"
     echo -e "${YELLOW}============================================================${NC}"
-    echo -e "To make your Raspberry Pi securely accessible to your watch,"
+    echo -e "To make your server securely accessible to your Garmin watch,"
     echo -e "you must allow 'Funnel' in your Tailscale account."
     echo -e "\n${CYAN}1. Open this link in your web browser:${NC}"
     echo -e "${GREEN}${ACL_LINK}${NC}"
@@ -179,11 +177,33 @@ EOF_ALIASES
     fi
 fi
 
-# 1. Generate User Services script
+# 1. Generate User Services script (system + systemd --user services)
 cat << 'EOF_SERVICES' > "$APP_DIR/user_services.sh"
 #!/bin/bash
 export LC_ALL=C
 echo "=== USER SERVICES ==="
+
+user_systemctl() {
+    local u="$1" uid="$2"
+    shift 2
+    local bus="/run/user/${uid}/bus"
+    [ -S "$bus" ] || return 1
+    if [ "$EUID" -eq 0 ] && [ "$u" != "root" ]; then
+        sudo -n -u "$u" env \
+            XDG_RUNTIME_DIR="/run/user/${uid}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" \
+            systemctl --user "$@"
+    else
+        XDG_RUNTIME_DIR="/run/user/${uid}" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" \
+        systemctl --user "$@"
+    fi
+}
+
+SYS_LIST=$(mktemp)
+USR_LIST=$(mktemp)
+trap 'rm -f "$SYS_LIST" "$USR_LIST"' EXIT
+
 for f in /etc/systemd/system/*.service; do
     [ -e "$f" ] || continue
     fname=$(basename "$f" .service)
@@ -195,15 +215,37 @@ for f in /etc/systemd/system/*.service; do
             echo "$fname"
             ;;
     esac
-done | sort > /tmp/user_services_list.txt
+done | sort -u > "$SYS_LIST"
 
-if [ ! -s /tmp/user_services_list.txt ]; then
+if [ "$EUID" -eq 0 ]; then
+    for d in /root /home/*; do
+        [ -d "$d/.config/systemd/user" ] || continue
+        u=$(stat -c '%U' "$d" 2>/dev/null) || continue
+        uid=$(stat -c '%u' "$d" 2>/dev/null) || continue
+        [ -z "$u" ] || [ "$u" = "UNKNOWN" ] && continue
+        for f in "$d/.config/systemd/user/"*.service; do
+            [ -f "$f" ] || continue
+            echo "${u}|${uid}|${d}|$(basename "$f" .service)"
+        done
+    done
+else
+    u=$(id -un)
+    uid=$(id -u)
+    if [ -d "$HOME/.config/systemd/user" ]; then
+        for f in "$HOME/.config/systemd/user/"*.service; do
+            [ -f "$f" ] || continue
+            echo "${u}|${uid}|${HOME}|$(basename "$f" .service)"
+        done
+    fi
+fi | sort -u > "$USR_LIST"
+
+if [ ! -s "$SYS_LIST" ] && [ ! -s "$USR_LIST" ]; then
     echo "No custom user services found."
-    rm -f /tmp/user_services_list.txt
     exit 0
 fi
 
 COUNT_ON=0; COUNT_OFF=0; COUNT_FAIL=0
+
 while read -r s; do
     [ -z "$s" ] && continue
     if systemctl is-failed --quiet "${s}.service" 2>/dev/null; then
@@ -219,8 +261,25 @@ while read -r s; do
         echo "🔴 $s"
         COUNT_OFF=$((COUNT_OFF + 1))
     fi
-done < /tmp/user_services_list.txt
-rm -f /tmp/user_services_list.txt
+done < "$SYS_LIST"
+
+while IFS='|' read -r u uid u_home s; do
+    [ -z "$s" ] && continue
+    if user_systemctl "$u" "$uid" is-failed --quiet "${s}.service" 2>/dev/null; then
+        echo "🚨 $s (user)"
+        COUNT_FAIL=$((COUNT_FAIL + 1))
+    elif user_systemctl "$u" "$uid" is-active --quiet "${s}.service" 2>/dev/null; then
+        echo "🟢 $s (user)"
+        COUNT_ON=$((COUNT_ON + 1))
+    elif [ -f "${u_home}/.config/systemd/user/${s}.timer" ] && user_systemctl "$u" "$uid" is-active --quiet "${s}.timer" 2>/dev/null; then
+        echo "🟢 $s (user)"
+        COUNT_ON=$((COUNT_ON + 1))
+    else
+        echo "🔴 $s (user)"
+        COUNT_OFF=$((COUNT_OFF + 1))
+    fi
+done < "$USR_LIST"
+
 echo "-------------------"
 echo "ON: $COUNT_ON | OFF: $COUNT_OFF | ERR: $COUNT_FAIL"
 EOF_SERVICES
@@ -277,27 +336,72 @@ fi
 EOF_GPIOSCAN
 chmod 755 "$APP_DIR/gpio_scan.sh"
 
-# 4. Generate System Updates & Upgrade scripts
+# 4. Generate System Updates & Upgrade scripts (Non-blocking & Root-safe)
 cat << 'EOF_SYSUPDATES' > "$APP_DIR/system_updates.sh"
 #!/bin/bash
 export LC_ALL=C
+CACHE_FILE="/tmp/sys_update.cache"
+LOCK_FILE="/tmp/sys_update.lock"
+SUDO=""
+[ "$EUID" -ne 0 ] && SUDO="sudo -n"
+
 echo "📦 SYSTEM UPDATES"
-if fuser /var/lib/dpkg/lock-frontend > /dev/null 2>&1; then
+
+if $SUDO fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
     echo "⏳ Apt is busy..."
-    echo "System is updating"
+    echo "Upgrade in progress"
     exit 0
 fi
-COUNT=$(apt-get -s upgrade 2> /dev/null | awk '/^[0-9]+ upgraded,/ {print $1}')
-if [ -z "$COUNT" ] || [ "$COUNT" -eq 0 ]; then
-    echo "✅ All up to date!"
-    echo "🛡️ System secure"
-else
-    echo "⚠️ $COUNT pkgs ready"
-    SEC=$(apt-get -s upgrade 2> /dev/null | grep -i "security" | grep -i "Inst" | wc -l || echo 0)
-    if [ "$SEC" -gt 0 ]; then
-        echo "🚨 $SEC sec patches!"
+
+if [ -f "$LOCK_FILE" ]; then
+    NOW=$(date +%s)
+    LTIME=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || echo "$NOW")
+    if [ $((NOW - LTIME)) -lt 120 ]; then
+        echo "⏳ Checking in bg,"
+        echo "click again in 15s"
+        exit 0
     fi
-    echo "💻 Use sys_upgrade"
+    rm -f "$LOCK_FILE"
+fi
+
+show_results() {
+    COUNT=$(awk '/^[0-9]+ upgraded,/ {print $1}' "$CACHE_FILE" 2>/dev/null)
+    if [ -z "$COUNT" ] || [ "$COUNT" -eq 0 ]; then
+        echo "✅ All up to date!"
+        echo "🛡️ System secure"
+    else
+        echo "⚠️ $COUNT pkgs ready"
+        SEC=$(grep -i "security" "$CACHE_FILE" 2>/dev/null | grep -i "Inst" | wc -l || echo 0)
+        if [ "$SEC" -gt 0 ]; then
+            echo "🚨 $SEC sec patches!"
+        fi
+        echo "🚀 Use Sys Upgrade"
+    fi
+}
+
+if [ -f "$CACHE_FILE" ]; then
+    NOW=$(date +%s)
+    CTIME=$(stat -c %Y "$CACHE_FILE" 2>/dev/null || echo 0)
+    if [ $((NOW - CTIME)) -lt 600 ]; then
+        show_results
+        exit 0
+    fi
+fi
+
+touch "$LOCK_FILE"
+(
+    $SUDO apt-get update -qq >/dev/null 2>&1
+    apt-get -s upgrade > "${CACHE_FILE}.tmp" 2>/dev/null
+    mv -f "${CACHE_FILE}.tmp" "$CACHE_FILE" 2>/dev/null
+    rm -f "$LOCK_FILE"
+) >/dev/null 2>&1 </dev/null &
+
+if [ -f "$CACHE_FILE" ]; then
+    show_results
+    echo "(Refreshing in bg)"
+else
+    echo "🔍 Checking in bg,"
+    echo "click again in 15s"
 fi
 EOF_SYSUPDATES
 chmod 755 "$APP_DIR/system_updates.sh"
@@ -305,17 +409,35 @@ chmod 755 "$APP_DIR/system_updates.sh"
 cat << 'EOF_SYSUPGRADE' > "$APP_DIR/system_upgrade.sh"
 #!/bin/bash
 export LC_ALL=C
-echo "🚀 Upgrade started..."
-echo "Working in background."
+CACHE_FILE="/tmp/sys_update.cache"
+LOG_FILE="/tmp/sys_upgrade.log"
+SUDO=""
+[ "$EUID" -ne 0 ] && SUDO="sudo -n"
+
+echo "🚀 SYST. UPGRADE"
+
+if $SUDO fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
+    echo "⏳ Already running!"
+    echo "Wait for finish."
+    exit 0
+fi
+
 (
-    while fuser /var/lib/dpkg/lock-frontend > /dev/null 2>&1; do sleep 5; done
-    LOG="/tmp/sys_upgrade.log"
-    sudo apt-get update -qq > /dev/null 2>&1
-    sudo apt-get upgrade -y > "$LOG" 2>&1
-) &
+    while $SUDO fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 3; done
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" > "$LOG_FILE" 2>&1
+    apt-get -s upgrade > "${CACHE_FILE}.tmp" 2>/dev/null
+    mv -f "${CACHE_FILE}.tmp" "$CACHE_FILE" 2>/dev/null
+) >/dev/null 2>&1 </dev/null &
+
+echo "⚡ Upgrade started!"
+echo "Running in bg..."
+echo "Check Sys Updates"
+echo "later for status."
 EOF_SYSUPGRADE
 chmod 755 "$APP_DIR/system_upgrade.sh"
-
 
 # Link helper scripts & aliases to user profiles
 for d in /home/*; do
@@ -443,7 +565,8 @@ COMMANDS = {
     "userservices": "/opt/rasppi-remote/user_services.sh",
     "gpio_scan": "/opt/rasppi-remote/gpio_scan.sh",
     "system_updates": "/opt/rasppi-remote/system_updates.sh",
-    "system_upgrade": "/opt/rasppi-remote/system_upgrade.sh &",
+    "system_upgrade": "/opt/rasppi-remote/system_upgrade.sh",
+    "sys_upgrade": "/opt/rasppi-remote/system_upgrade.sh",
     "docker_status": """
         if ! command -v docker &> /dev/null; then
             echo "🐳 Docker not installed"
@@ -499,11 +622,13 @@ COMMANDS = {
         }
         net_info
     """.strip(),
-    "reboot_pi": "( sleep 3 && sudo reboot ) >/dev/null 2>&1 &"
+    "reboot_pi": "( sleep 3 && reboot ) >/dev/null 2>&1 </dev/null &"
 }
 
-for i in range(1, 31):
-    COMMANDS[f"custom_slot{i}"] = f"printf 'ℹ️ Custom Slot {i}\\nConfigure in ~/.bash_aliases'"
+CUSTOM_SLOTS = {
+    f"custom_slot{i}": f"printf 'ℹ️ Custom Slot {i}\\nConfigure in ~/.bash_aliases'"
+    for i in range(1, 31)
+}
 
 def is_direct_ip_allowed(ip_str):
     try:
@@ -630,13 +755,17 @@ def run_command(action_with_token):
     cmd = None
     run_as_user = "root"
 
-    if action in system_aliases:
+    # Built-in system commands always execute with root privileges first
+    if action in COMMANDS:
+        cmd = COMMANDS[action]
+        run_as_user = "root"
+    elif action in system_aliases:
         cmd = system_aliases[action]["cmd"]
         run_as_user = system_aliases[action]["owner"]
         if "journalctl" in cmd or "tail " in cmd:
             cmd = re.sub(r'\s+-f(\s+|$)', ' --no-pager ', cmd)
-    elif action in COMMANDS:
-        cmd = COMMANDS[action]
+    elif action in CUSTOM_SLOTS:
+        cmd = CUSTOM_SLOTS[action]
         run_as_user = "root"
     else:
         return jsonify({"status": "error", "wykonano": None, "output": f"ERROR:\nUnknown action: {action}"}), 404
@@ -655,8 +784,9 @@ def run_command(action_with_token):
         if clean_cmd.endswith("&"):
             clean_cmd = clean_cmd[:-1].strip()
 
-        if run_as_user != "root" and not clean_cmd.startswith("su "):
-            clean_cmd = f"sudo -u {shlex.quote(run_as_user)} bash -c {shlex.quote(clean_cmd)}"
+        # If a custom command uses sudo, run directly as root to avoid password prompt hangs on non-RPi Linux
+        if run_as_user != "root" and not clean_cmd.startswith("su ") and "sudo " not in f"{clean_cmd} ":
+            clean_cmd = f"sudo -n -u {shlex.quote(run_as_user)} bash -c {shlex.quote(clean_cmd)}"
 
         if is_async:
             subprocess.Popen(
@@ -766,7 +896,7 @@ echo -e "\n============================================================"
 echo -e "            [+] INSTALLATION COMPLETE! [+]                  "
 echo -e "============================================================"
 echo -e "Server URL: https://${TS_DOMAIN}/api/run/"
-echo -e "Token:      ${SECRET_TOKEN}"
+echo -e "Token:      ${SECURITY_TOKEN}"
 echo -e ""
 echo -e "Tip: Run 'sudo rasppi-remote' anytime to view credentials."
 echo -e "============================================================"
